@@ -1,0 +1,23 @@
+{
+  "name": "isawvern-concordium",
+  "version": "0.1.0",
+  "description": "Vern, the iSawVern public-defense intake agent, with a Verified by Concordium badge, x402 sponsor payments and on-chain intake receipts (Concordium testnet).",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "check": "node scripts/check-setup.mjs",
+    "register": "node scripts/register-vern.mjs",
+    "card": "node scripts/build-card.mjs",
+    "pin": "node scripts/pin-card.mjs",
+    "vern": "node src/vern-server.mjs",
+    "sponsor": "node src/sponsor-agent.mjs",
+    "selftest": "node scripts/offline-selftest.mjs"
+  },
+  "dependencies": {
+    "@concordium/web-sdk": "^12.1.0",
+    "@x402/concordium": "^2.33.0",
+    "@x402/core": "^2.33.0",
+    "express": "^4.21.2"
+  }
+}
