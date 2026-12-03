@@ -47,6 +47,35 @@ assert(vern.address !== fac.address, 'three distinct accounts load from wallet-e
 const signed = await buildSignedAnchorOffline(vern, 'ISAWVERN-RECEIPT v1 test sha256:00', SequenceNumber.create(1));
 assert(signed?.signature || signed?.signatures || signed, 'RegisterData anchor builds and signs from the export');
 
+console.log('sponsor spending limits');
+process.env.SPONSOR_LEDGER = path.join(dir, 'ledger.json');
+const { DEFAULT_POLICY, checkPayment, recordPayment, readLedger } = await import('../src/spend-policy.mjs');
+const policy = { ...DEFAULT_POLICY, allowedPayees: [vern.address] };
+const reqOk = { network: 'ccd:4221332d34e1694168c2a0c0b3fd0f27', asset: 'CCD', amount: '1000000', payTo: vern.address };
+assert(checkPayment({ requirements: reqOk, intakeRef: 'A', policy, ledger: { payments: [] } }).ok, 'pays the badge owner within limits');
+assert(!checkPayment({ requirements: { ...reqOk, payTo: fac.address }, intakeRef: 'A', policy, ledger: { payments: [] } }).ok, 'refuses a payee the badge does not vouch for');
+assert(!checkPayment({ requirements: { ...reqOk, amount: '2000000' }, intakeRef: 'A', policy, ledger: { payments: [] } }).ok, 'refuses a price above the per-intake cap');
+assert(!checkPayment({ requirements: { ...reqOk, asset: 'USDR' }, intakeRef: 'A', policy, ledger: { payments: [] } }).ok, 'refuses an unexpected asset');
+for (let i = 0; i < 5; i++) recordPayment({ intakeRef: `R${i}`, amountMicro: '1000000', payTo: vern.address, tx: `t${i}` });
+const capped = checkPayment({ requirements: reqOk, intakeRef: 'R9', policy, ledger: readLedger() });
+assert(!capped.ok && capped.reasons.some((r) => r.includes('daily cap')), 'refuses once the 5 CCD daily cap is spent');
+assert(checkPayment({ requirements: reqOk, intakeRef: 'R0', policy, ledger: readLedger() }).reasons.some((r) => r.includes('already paid')), 'refuses paying the same intake twice');
+
+console.log('consent + receipt');
+const { buildReceipt, consentProblem } = await import('../src/receipt.mjs');
+const { canonical } = await import('../src/config.mjs');
+const intakes = JSON.parse(fs.readFileSync('demo/intakes.json', 'utf8'));
+assert(consentProblem(intakes[0]) === null, 'intake with a recorded yes is billable');
+assert(/declined/.test(consentProblem(intakes.find((i) => i.ref === 'VRN-2026-0003'))), 'intake where the caller said no is refused');
+assert(/before/.test(consentProblem({ ...intakes[0], consent: { ...intakes[0].consent, at: '2099-01-01T00:00:00Z' } })), 'consent captured after the intake is refused');
+const { receipt, receiptHash, salt } = buildReceipt(intakes[0], { transaction: 'ab'.repeat(32), payer: 'x' }, null, { badge: 'B', account: vern.address });
+const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+assert(sha(canonical(receipt)) === receiptHash, 'receipt hash recomputes from the receipt');
+assert(sha(salt + canonical(intakes[0].fields)) === receipt.intakeCommitment, 'office can prove the intake with its salt');
+assert(sha(salt + canonical({ intakeRef: intakes[0].ref, ...intakes[0].consent })) === receipt.consent.commitment, 'office can prove the consent with its salt');
+assert(!/Jordan|555-0100|2026-12-21/.test(JSON.stringify(receipt)), 'receipt carries no name, phone or court date');
+assert(Buffer.byteLength(`ISAWVERN-RECEIPT v1 ${receipt.intakeRef} sha256:${receiptHash}`) <= 256, 'anchor fits in RegisterData (256 bytes)');
+
 console.log('Vern server 402 challenge');
 const port = 4900 + Math.floor(Math.random() * 90);
 const child = spawn(process.execPath, ['src/vern-server.mjs'], {
@@ -77,6 +106,12 @@ try {
     body: JSON.stringify({ intakeRef: 'nope' }),
   });
   assert(miss.status === 404, 'unknown intake is rejected before any payment');
+  const declined = await fetch(`http://localhost:${port}/v1/intake-receipts`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ intakeRef: 'VRN-2026-0003' }),
+  });
+  assert(declined.status === 409 && (await declined.json()).error === 'consent_missing', 'no consent: Vern refuses with 409 and quotes no price');
   const body = await res.text();
   assert(!/Jordan|555-0100/.test(body), 'challenge leaks no intake personal data');
   console.log('\nAll offline checks passed. Live run needs real testnet keys: npm run check.');

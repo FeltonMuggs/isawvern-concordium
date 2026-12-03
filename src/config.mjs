@@ -112,3 +112,15 @@ export function writeState(patch) {
   fs.writeFileSync(f, JSON.stringify(next, null, 2) + '\n');
   return next;
 }
+
+// Deterministic JSON (sorted keys at every level) so receipt hashes are reproducible.
+export function canonical(value) {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value);
+}

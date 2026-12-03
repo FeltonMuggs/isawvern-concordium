@@ -6,7 +6,6 @@
 //   2. verifies + settles the sponsor's signed payment through the facilitator,
 //   3. issues a privacy-preserving intake receipt (no personal data, only a salted hash),
 //   4. anchors the receipt hash on-chain from Vern's own verified account (RegisterData).
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
@@ -33,6 +32,7 @@ import {
   txUrl,
 } from './config.mjs';
 import { anchorData } from './chain.mjs';
+import { buildReceipt, consentProblem } from './receipt.mjs';
 
 const vern = loadAccount('vern');
 const facilitatorAccount = loadAccount('facilitator');
@@ -70,45 +70,6 @@ async function paymentRequirements() {
   );
 }
 
-// Deterministic JSON (sorted keys at every level) so hashes are reproducible.
-function canonical(value) {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  if (value && typeof value === 'object') {
-    return `{${Object.keys(value)
-      .sort()
-      .map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`)
-      .join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
-
-function buildReceipt(intake, settle, payerBadge) {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const intakeCommitment = crypto
-    .createHash('sha256')
-    .update(salt + canonical(intake.fields))
-    .digest('hex');
-  const receipt = {
-    type: 'isawvern.intake-receipt/v1',
-    intakeRef: intake.ref,
-    county: intake.fields.county,
-    completedAt: intake.completedAt,
-    fieldsCollected: Object.keys(intake.fields).length,
-    routedTo: intake.routedTo,
-    intakeCommitment, // salted SHA-256 of the five intake fields; salt stays with the office
-    agent: { name: 'Vern', badge: readState().badge ?? null, account: vern.address },
-    payment: {
-      network: NETWORK,
-      tx: settle.transaction,
-      payer: settle.payer,
-      amountMicroCcd: RECEIPT_PRICE_MICRO_CCD,
-      payerBadge: payerBadge ?? null,
-    },
-    issuedAt: new Date().toISOString(),
-  };
-  const receiptHash = crypto.createHash('sha256').update(canonical(receipt)).digest('hex');
-  return { receipt, receiptHash, salt };
-}
 
 const app = express();
 app.use(express.json());
@@ -119,6 +80,11 @@ app.post('/v1/intake-receipts', async (req, res) => {
   const intakeRef = req.body?.intakeRef;
   const intake = intakes.find((i) => i.ref === intakeRef);
   if (!intake) return res.status(404).json({ error: 'unknown_intake', intakeRef });
+  const noConsent = consentProblem(intake);
+  if (noConsent) {
+    // Refuse before quoting a price: no consent, no billable intake, nothing goes on-chain.
+    return res.status(409).json({ error: 'consent_missing', intakeRef, message: noConsent });
+  }
 
   const requirements = await paymentRequirements();
   const resource = {
@@ -161,7 +127,13 @@ app.post('/v1/intake-receipts', async (req, res) => {
   settledPayments.add(settle.transaction);
   console.log(`[vern] payment final: ${txUrl(settle.transaction)}`);
 
-  const { receipt, receiptHash } = buildReceipt(intake, settle, payerBadge);
+  const { receipt, receiptHash, salt } = buildReceipt(intake, settle, payerBadge, { badge: readState().badge ?? null, account: vern.address });
+  // Stand-in for the office's own records: the salt never leaves this machine (gitignored).
+  const saltFile = path.join(ROOT, 'evidence', 'receipt-salts.local.json');
+  const salts = fs.existsSync(saltFile) ? JSON.parse(fs.readFileSync(saltFile, 'utf8')) : {};
+  salts[receiptHash] = { intakeRef, salt };
+  fs.mkdirSync(path.dirname(saltFile), { recursive: true });
+  fs.writeFileSync(saltFile, JSON.stringify(salts, null, 2) + '\n');
 
   let anchor = null;
   try {
